@@ -10,6 +10,8 @@ use tap_garden::dynamic::travel_time::link_travel_times;
 
 #[test]
 fn dta_test() -> Result<()> {
+    // cargo test --no-run --profile release-profile --test dta_test
+    // samply record <executable>
     dta_test_parameterized("./data/SiouxFalls", 120, 1.0, 30, 1.0, 10.0, 100)?;
     dta_test_parameterized("./data/ChicagoSketch", 800, 0.1, 30, 0.5, 1.0, 10)?;
 
@@ -105,6 +107,8 @@ fn dta_test_parameterized(
                     &free_flow_travel_time,
                 )
             );
+            drop(_costs);
+            drop(indices);
 
             cumulative_flows = time_it!(
                 "Running DNL",
@@ -121,7 +125,7 @@ fn dta_test_parameterized(
                     })
                     .collect::<Vec<_>>()
             );
-
+            
             (_costs, indices) = time_it!(
                 "Running DOT",
                 dot.run::<true>(
