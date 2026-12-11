@@ -39,13 +39,14 @@ impl<RP, FD: FundamentalDiagram> AON<RP, FD> {
                         .position(|link| link.index() == successor_trees[destination][node])
                         .unwrap()
                 };
+                
+                let mut fractions = vec![0.0; network.outgoing_links(node).len()];
+                fractions[j] = 1.0;
 
-                for tn in 0..time_steps {
-                    mofs.set_fraction(node, tn, destination, j, 1.0);
+                for tn in (0..time_steps).rev() {
+                    mofs.set_fractions(node, tn, destination, &fractions);
                 }
             }
-
-            mofs.compress_for_node(node);
         }
 
         mofs

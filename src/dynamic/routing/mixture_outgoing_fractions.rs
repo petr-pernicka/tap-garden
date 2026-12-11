@@ -1,15 +1,13 @@
 use crate::network::{Network, NodeIndex};
 use get_size2::GetSize;
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
 use std::ops::Range;
 
 #[derive(GetSize)]
 pub struct MixtureOutgoingFractions {
     destinations: usize,
     time_steps: usize,
-    temporary_grid: Vec<f64>,
-    mof_intersections: Vec<MofIntersection>,
+    mof_nodes: Vec<MofNode>,
     used_nodes: Range<NodeIndex>,
 }
 
@@ -17,55 +15,39 @@ impl MixtureOutgoingFractions {
     pub fn new(network: &Network, used_nodes: Range<NodeIndex>, time_steps: usize) -> Self {
         debug_assert!(used_nodes.end <= network.nodes().len());
 
-        let max_outgoing_links = network
-            .nodes()
-            .map(|n| network.outgoing_links(n).len())
-            .max()
-            .unwrap();
+        let mut mof_nodes = Vec::with_capacity(used_nodes.len());
 
-        let temporary_grid = vec![0.; network.zones().len() * time_steps * max_outgoing_links];
-
-        let mut mof_intersections = Vec::with_capacity(used_nodes.len());
+        let destinations = network.zones().len();
         for n in used_nodes.clone() {
-            mof_intersections.push(MofIntersection {
-                num_outgoing_links: network.outgoing_links(n).len(),
-                destinations: network.zones().len(),
+            let num_outgoing_links = network.outgoing_links(n).len();
+
+            mof_nodes.push(MofNode {
+                num_outgoing_links,
+                destinations,
                 time_steps,
-                offsets: vec![0; network.zones().len() + 1],
-                indices: vec![],
-                values: vec![],
-                pool: vec![],
+                time_curves: vec![vec![]; destinations],
+                pool: VectorPool::new(num_outgoing_links),
             });
         }
 
         Self {
-            destinations: network.zones().len(),
+            destinations,
             time_steps,
-            temporary_grid,
-            mof_intersections,
+            mof_nodes,
             used_nodes,
         }
     }
 
-    pub fn compress_for_node(&mut self, n: usize) {
-        debug_assert!(self.used_nodes.contains(&n));
-        let n = n - self.used_nodes.start;
-
-        self.mof_intersections[n].compress(&mut self.temporary_grid)
-    }
-
-    pub fn set_fraction(&mut self, n: usize, tn: usize, d: usize, j: usize, value: f64) {
+    pub fn set_fractions(&mut self, n: usize, tn: usize, d: usize, fractions: &[f64]) {
         debug_assert!(self.used_nodes.contains(&n));
         let n = n - self.used_nodes.start;
 
         debug_assert!(tn < self.time_steps);
         debug_assert!(d < self.destinations);
-        debug_assert!(j < self.mof_intersections[n].num_outgoing_links);
-        debug_assert!((0.0..=1.).contains(&value));
+        debug_assert!(fractions.iter().all(|x| (0.0..=1.).contains(x)));
+        debug_assert!((fractions.iter().sum::<f64>() - 1.0).abs() < 1e-8);
 
-        let num_ougoing_links = self.mof_intersections[n].num_outgoing_links;
-        self.temporary_grid
-            [tn * self.destinations * num_ougoing_links + d * num_ougoing_links + j] = value;
+        self.mof_nodes[n].set_fractions(tn, d, fractions);
     }
 
     pub fn get_fractions(&self, n: usize, tn: usize, d: usize) -> &[f64] {
@@ -75,7 +57,7 @@ impl MixtureOutgoingFractions {
         debug_assert!(tn < self.time_steps);
         debug_assert!(d < self.destinations);
 
-        self.mof_intersections[n].get_fractions(tn, d)
+        self.mof_nodes[n].get_fractions(tn, d)
     }
 
     pub fn destinations(&self) -> usize {
@@ -113,138 +95,92 @@ impl MixtureOutgoingFractions {
 /// We now observe that there are long sequences of constant values across many time steps
 /// in the grid
 #[derive(GetSize)]
-struct MofIntersection {
+pub struct MofNode {
     num_outgoing_links: usize,
     destinations: usize,
     time_steps: usize,
-    offsets: Vec<usize>,
-    indices: Vec<usize>,
-    values: Vec<usize>,
-    pool: Vec<f64>,
+    // Pair (index into pool, lowest time for which this index holds)
+    time_curves: Vec<Vec<(usize, usize)>>, // TODO preallocate and after DUE, shrink
+    pool: VectorPool,
 }
 
-impl MofIntersection {
+impl MofNode {
+    fn set_fractions(&mut self, tn: usize, d: usize, fractions: &[f64]) {
+        debug_assert!(self.time_curves.len() == self.destinations);
+        debug_assert!(match self.time_curves[d].last() {
+            None => tn + 1 == self.time_steps,
+            Some(&(_, last_tn)) => tn + 1 == last_tn,
+        });
+
+        let index_in_pool = self.pool.find_or_insert(fractions);
+        let time_curve = &mut self.time_curves[d];
+
+        match time_curve.last_mut() {
+            Some((value, start)) if *value == index_in_pool => {
+                // Same pool vector as the previous step: extend the constant part backwards.
+                *start = tn;
+            }
+            _ => {
+                // First step, or a different vector: start a new constant part.
+                time_curve.push((index_in_pool, tn));
+            }
+        }
+
+        // Each time curve must have last.1 equal to 0 after all fractions are set.
+    }
+
     fn get_fractions(&self, tn: usize, d: usize) -> &[f64] {
-        unsafe {
-            let mut i = *self.offsets.get_unchecked(d);
-            let last = *self.offsets.get_unchecked(d + 1) - 1;
-
-            while i < last && *self.indices.get_unchecked(i + 1) <= tn {
-                i += 1;
-            }
-
-            let index = *self.values.get_unchecked(i);
-            self.pool.get_unchecked(
-                index * self.num_outgoing_links..(index + 1) * self.num_outgoing_links,
-            )
-        }
-    }
-
-    fn compress(&mut self, temporary_grid: &mut [f64]) {
-        let destinations = self.destinations;
-        let time_steps = self.time_steps;
-
-        // 1. Create the index grid and pool of unique vectors.
-        let mut index_grid = vec![0; destinations * time_steps];
-
-        let mut pool_len = 0;
-        let mut vector_to_pool_index: BTreeMap<OrdVec, usize> = BTreeMap::new();
-
-        for d in 0..destinations {
-            for tn in 0..time_steps {
-                // The slice of the vector for (tn, d).
-                let start =
-                    tn * destinations * self.num_outgoing_links + d * self.num_outgoing_links;
-                let end =
-                    tn * destinations * self.num_outgoing_links + (d + 1) * self.num_outgoing_links;
-                let vector = &temporary_grid[start..end];
-
-                // Set the value in grid to the index of the vector in the pool of unique
-                // vectors, adding it if necessary.
-                let pool_index = vector_to_pool_index.get(&OrdVec(vector));
-
-                if let Some(pool_index) = pool_index {
-                    index_grid[d * time_steps + tn] = *pool_index;
-                } else {
-                    vector_to_pool_index.insert(OrdVec(vector), pool_len);
-                    index_grid[d * time_steps + tn] = pool_len;
-                    pool_len += 1;
-                }
-            }
-        }
-
-        let mut pool = vec![0.; pool_len * self.num_outgoing_links];
-        for (vector, pool_index) in vector_to_pool_index {
-            let start = pool_index * self.num_outgoing_links;
-            let end = (pool_index + 1) * self.num_outgoing_links;
-            pool[start..end].copy_from_slice(vector.0);
-        }
-
-        // 2. Compress the grid.
-        // 2.1. Initialize the offsets for the CSR
-        for d in 0..destinations {
-            let mut num_periods = 1;
-            for tn in 1..time_steps {
-                if index_grid[d * time_steps + tn] != index_grid[d * time_steps + tn - 1] {
-                    num_periods += 1;
-                }
-            }
-
-            self.offsets[d + 1] = self.offsets[d] + num_periods;
-        }
-
-        let total_num_periods = self.offsets.last().unwrap();
-        self.indices = vec![0; *total_num_periods];
-        self.values = vec![0; *total_num_periods];
-
-        for d in 0..destinations {
-            // values[i] is the value that lies in the grid on positions from
-            // grid[indices[i] * destinations + d] to
-            // grid[(indices[i + 1] - 1) * destinations + d].
-            // That is, on the positions in the grid where t is in interval
-            // [indices[i], indices[i + 1]) and for this destination.
-            self.indices[self.offsets[d]] = 0;
-            self.values[self.offsets[d]] = index_grid[d * time_steps];
-            let mut i = self.offsets[d] + 1;
-            for tn in 1..time_steps {
-                if index_grid[d * time_steps + tn] != index_grid[d * time_steps + tn - 1] {
-                    self.indices[i] = tn;
-                    self.values[i] = index_grid[d * time_steps + tn];
-                    i += 1;
-                }
-            }
-        }
-
-        self.pool = pool;
-        temporary_grid[..destinations * time_steps * self.num_outgoing_links].fill(0.);
+        let time_curve = &self.time_curves[d];
+        let index = time_curve.iter().find(|(_, t)| *t <= tn).unwrap().0;
+        self.pool.get_vector(index)
     }
 }
 
-struct OrdVec<'a>(&'a [f64]);
-
-impl Eq for OrdVec<'_> {}
-
-impl PartialEq<Self> for OrdVec<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
-    }
+#[derive(GetSize)]
+pub struct VectorPool {
+    vecs_len: usize,
+    pool: Vec<f64>,
+    pool_indices: Vec<usize>,
 }
 
-impl PartialOrd<Self> for OrdVec<'_> {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
+impl VectorPool {
+    pub fn new(vecs_len: usize) -> VectorPool {
+        debug_assert!(vecs_len > 0);
+
+        Self {
+            vecs_len,
+            pool: vec![],
+            pool_indices: vec![],
+        }
     }
-}
 
-impl Ord for OrdVec<'_> {
-    fn cmp(&self, other: &Self) -> Ordering {
-        debug_assert_eq!(self.0.len(), other.0.len());
+    pub fn get_vector(&self, i: usize) -> &[f64] {
+        &self.pool[i * self.vecs_len..(i + 1) * self.vecs_len]
+    }
 
-        for i in 0..self.0.len() {
-            if self.0[i] < other.0[i] {
+    pub fn find_or_insert(&mut self, v: &[f64]) -> usize {
+        match self
+            .pool_indices
+            .binary_search_by(|&i| VectorPool::cmp_vec(self.get_vector(i), v))
+        {
+            Ok(i) => self.pool_indices[i],
+            Err(_) => {
+                let i = self.pool.len() / self.vecs_len;
+                self.pool.extend_from_slice(&v);
+                self.pool_indices.push(i);
+                i
+            }
+        }
+    }
+
+    fn cmp_vec(this: &[f64], other: &[f64]) -> Ordering {
+        debug_assert_eq!(this.len(), other.len());
+
+        for i in 0..this.len() {
+            if this[i] < other[i] {
                 return Ordering::Less;
             }
-            if self.0[i] > other.0[i] {
+            if this[i] > other[i] {
                 return Ordering::Greater;
             }
         }

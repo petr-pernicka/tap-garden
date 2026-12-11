@@ -86,7 +86,7 @@ impl<FD: FundamentalDiagram> DOT<FD> {
     }
 
     pub fn travel_time<'a>(
-        mut link: &'a Link,
+        link: &'a Link,
         tn: usize,
         time_steps: usize,
         step_size: f64,
