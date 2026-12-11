@@ -25,7 +25,7 @@ impl MixtureOutgoingFractions {
                 num_outgoing_links,
                 destinations,
                 time_steps,
-                time_curves: vec![vec![]; destinations],
+                piecewise_constants: vec![vec![]; destinations],
                 pool: VectorPool::new(num_outgoing_links),
             });
         }
@@ -62,6 +62,73 @@ impl MixtureOutgoingFractions {
 
     pub fn destinations(&self) -> usize {
         self.destinations
+    }
+
+    pub fn print_diagnostics(&self) {
+        println!("-------------------------------");
+        println!(
+            "Using nodes {:?} for a total of {}",
+            self.used_nodes,
+            self.used_nodes.len()
+        );
+        println!("Total size: {} kB", self.get_size() / 1024);
+        println!("Piecewise constant functions:");
+        println!(
+            "\tAverage length: {:.2}",
+            self.mof_nodes
+                .iter()
+                .map(|x| x.piecewise_constants.iter().map(|y| y.len()).sum::<usize>())
+                .sum::<usize>() as f64
+                / (self.destinations * self.mof_nodes.len()) as f64
+        );
+        println!(
+            "\tMax length: {}",
+            self.mof_nodes
+                .iter()
+                .map(|x| x.piecewise_constants.iter().map(|y| y.len()).max().unwrap())
+                .max()
+                .unwrap()
+        );
+        println!(
+            "\tTotal size: {} kB",
+            self.mof_nodes
+                .iter()
+                .map(|x| x.piecewise_constants.get_size())
+                .sum::<usize>()
+                / 1024
+        );
+        println!(
+            "\tOverhead of vectors: {} kB",
+            self.mof_nodes.len() * size_of::<Vec<Vec<(usize, usize)>>>()
+                + self.mof_nodes.len() * self.destinations * size_of::<Vec<(usize, usize)>>()
+                    / 1024
+        );
+        println!("Vector pools:");
+        println!(
+            "\tAverage length (in vectors): {:.2}",
+            self.mof_nodes
+                .iter()
+                .map(|x| x.pool.pool_indices.len())
+                .sum::<usize>() as f64
+                / self.mof_nodes.len() as f64
+        );
+        println!(
+            "\tMax length (in vectors): {}",
+            self.mof_nodes
+                .iter()
+                .map(|x| x.pool.pool_indices.len())
+                .max()
+                .unwrap()
+        );
+        println!(
+            "\tTotal size: {} kB",
+            self.mof_nodes
+                .iter()
+                .map(|x| x.pool.get_size())
+                .sum::<usize>()
+                / 1024
+        );
+        println!("-------------------------------");
     }
 }
 
@@ -100,29 +167,29 @@ pub struct MofNode {
     destinations: usize,
     time_steps: usize,
     // Pair (index into pool, lowest time for which this index holds)
-    time_curves: Vec<Vec<(usize, usize)>>, // TODO preallocate and after DUE, shrink
+    piecewise_constants: Vec<Vec<(usize, usize)>>, // TODO preallocate and after DUE, shrink
     pool: VectorPool,
 }
 
 impl MofNode {
     fn set_fractions(&mut self, tn: usize, d: usize, fractions: &[f64]) {
-        debug_assert!(self.time_curves.len() == self.destinations);
-        debug_assert!(match self.time_curves[d].last() {
+        debug_assert!(self.piecewise_constants.len() == self.destinations);
+        debug_assert!(match self.piecewise_constants[d].last() {
             None => tn + 1 == self.time_steps,
             Some(&(_, last_tn)) => tn + 1 == last_tn,
         });
 
         let index_in_pool = self.pool.find_or_insert(fractions);
-        let time_curve = &mut self.time_curves[d];
+        let piecewise_constant = &mut self.piecewise_constants[d];
 
-        match time_curve.last_mut() {
+        match piecewise_constant.last_mut() {
             Some((value, start)) if *value == index_in_pool => {
                 // Same pool vector as the previous step: extend the constant part backwards.
                 *start = tn;
             }
             _ => {
                 // First step, or a different vector: start a new constant part.
-                time_curve.push((index_in_pool, tn));
+                piecewise_constant.push((index_in_pool, tn));
             }
         }
 
@@ -130,8 +197,8 @@ impl MofNode {
     }
 
     fn get_fractions(&self, tn: usize, d: usize) -> &[f64] {
-        let time_curve = &self.time_curves[d];
-        let index = time_curve.iter().find(|(_, t)| *t <= tn).unwrap().0;
+        let piecewise_constant = &self.piecewise_constants[d];
+        let index = piecewise_constant.iter().find(|(_, t)| *t <= tn).unwrap().0;
         self.pool.get_vector(index)
     }
 }

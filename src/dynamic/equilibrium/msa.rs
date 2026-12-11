@@ -32,7 +32,7 @@ impl<FD: FundamentalDiagram> DynamicUserEquilibrium<MixtureOutgoingFractions, FD
         _free_flow_travel_time: &[f64],
     ) -> MixtureOutgoingFractions {
         let lambda = 1.0 / (self.iteration + 2) as f64;
-        let mut mofs_new = MixtureOutgoingFractions::new(network, network.nodes(), time_steps);
+        let mut mofs_new = MixtureOutgoingFractions::new(network, network.routed_nodes(), time_steps);
 
         for n in network.routed_nodes() {
             for tn in (0..time_steps).rev() {
