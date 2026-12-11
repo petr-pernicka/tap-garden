@@ -99,9 +99,9 @@ impl MixtureOutgoingFractions {
         );
         println!(
             "\tOverhead of vectors: {} kB",
-            self.mof_nodes.len() * size_of::<Vec<Vec<(usize, usize)>>>()
-                + self.mof_nodes.len() * self.destinations * size_of::<Vec<(usize, usize)>>()
-                    / 1024
+            (self.mof_nodes.len() * size_of::<Vec<Vec<(usize, usize)>>>()
+                + self.mof_nodes.len() * self.destinations * size_of::<Vec<(usize, usize)>>())
+                / 1024
         );
         println!("Vector pools:");
         println!(
@@ -231,10 +231,10 @@ impl VectorPool {
             .binary_search_by(|&i| VectorPool::cmp_vec(self.get_vector(i), v))
         {
             Ok(i) => self.pool_indices[i],
-            Err(_) => {
+            Err(pos) => {
                 let i = self.pool.len() / self.vecs_len;
-                self.pool.extend_from_slice(&v);
-                self.pool_indices.push(i);
+                self.pool.extend_from_slice(v);
+                self.pool_indices.insert(pos, i);
                 i
             }
         }
