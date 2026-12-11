@@ -32,22 +32,27 @@ impl<FD: FundamentalDiagram> DynamicUserEquilibrium<MixtureOutgoingFractions, FD
         _free_flow_travel_time: &[f64],
     ) -> MixtureOutgoingFractions {
         let lambda = 1.0 / (self.iteration + 2) as f64;
-        let mut mofs_new = MixtureOutgoingFractions::new(network, network.routed_nodes(), time_steps);
+        let mut mofs_new =
+            MixtureOutgoingFractions::new(network, network.routed_nodes(), time_steps);
+
+        let mut fractions_buffer = [0.0; 16];
 
         for n in network.routed_nodes() {
             for tn in (0..time_steps).rev() {
                 for d in network.zones() {
-                    let mut fractions = mofs.get_fractions(n, tn, d).to_vec();
+                    let fractions = mofs.get_fractions(n, tn, d);
                     debug_assert!(fractions.len() == network.outgoing_links(n).len());
 
-                    for (jk, fraction) in fractions.iter_mut().enumerate() {
+                    for jk in 0..fractions.len() {
                         let is_link_on_shortest_path =
                             f64::from(indices.get_index(tn, n, d) == jk as u8);
 
-                        *fraction = (1.0 - lambda) * *fraction + is_link_on_shortest_path * lambda;
+                        fractions_buffer[jk] =
+                            (1.0 - lambda) * fractions[jk] + is_link_on_shortest_path * lambda;
                     }
 
-                    mofs_new.set_fractions(n, tn, d, &fractions);
+                    let fractions_new = &fractions_buffer[0..fractions.len()];
+                    mofs_new.set_fractions(n, tn, d, fractions_new);
                 }
             }
         }
